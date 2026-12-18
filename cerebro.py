@@ -1677,3 +1677,100 @@ def procesar_comando(comando_crudo, modo_online=True):
             return resultado
 
     return procesar_por_reglas(comando_crudo)
+
+import gestor_ventanas
+from portapapeles_citas import EstadoCita
+
+_estado_cita = EstadoCita()
+_ultimas_ventanas = []
+
+
+def manejar_comando_ventanas_y_citas(cmd_limpio: str):
+    global _ultimas_ventanas
+    t = (cmd_limpio or "").strip().lower()
+
+    # 1. Listar / resumir ventanas
+    if any(k in t for k in ("que ventanas", "qué ventanas", "lista ventanas", "listar ventanas", "ventanas abiertas")):
+        _ultimas_ventanas = gestor_ventanas.listar_ventanas()
+        acciones.hablar(gestor_ventanas.resumir_ventanas_voz(_ultimas_ventanas), esperar=False)
+        return True
+
+    # 2. Cambiar a ventana por número ("ve a la ventana 2", "ventana 1")
+    for i in range(1, 10):
+        if f"ventana {i}" in t or f"la {i}" in t and "ventana" in t:
+            ventanas = _ultimas_ventanas or gestor_ventanas.listar_ventanas()
+            if i <= len(ventanas):
+                v = ventanas[i - 1]
+                gestor_ventanas.enfocar_ventana(v["hwnd"])
+                acciones.hablar(f"Cambiando a {v['tipo']}: {v['titulo'][:35]}.", esperar=False)
+                return True
+
+    # 3. Cambiar a ventana por tipo ("cambia a word", "ve al navegador", "abre excel", "carpeta")
+    mapa_tipos = {
+        "word": "Word",
+        "excel": "Excel",
+        "carpeta": "Carpeta",
+        "navegador": "Navegador",
+        "chrome": "Navegador",
+        "edge": "Navegador",
+    }
+    if any(t.startswith(p) for p in ("ve a ", "cambia a ", "cambiame a ", "cámbiame a ", "ir a ", "enfoca ")):
+        for clave, tipo in mapa_tipos.items():
+            if clave in t:
+                ventanas = gestor_ventanas.listar_ventanas()
+                match = next((v for v in ventanas if v["tipo"] == tipo), None)
+                if match:
+                    gestor_ventanas.enfocar_ventana(match["hwnd"])
+                    acciones.hablar(f"Cambiando a {tipo}.", esperar=False)
+                    return True
+
+    # 4. Marcar inicio de cita ("copia desde aqui", "cita desde aqui")
+    if any(k in t for k in ("copia desde aqui", "copia desde aquí", "desde aqui", "desde aquí", "marcar inicio")):
+        frag = _estado_cita.marcar_inicio(offset_retroceso=1)
+        if frag:
+            acciones.hablar(f"Inicio marcado cerca de: {frag[:60]}. Sigue hasta decir hasta aquí.", esperar=False)
+        else:
+            acciones.hablar("Aún no tengo fragmentos dictados o leídos para marcar inicio.", esperar=False)
+        return True
+
+    # 5. Marcar fin de cita y leer selección
+    if any(k in t for k in ("hasta aqui", "hasta aquí", "terminar cita", "fin de cita")):
+        texto = _estado_cita.marcar_fin()
+        if texto:
+            acciones.hablar(f"Seleccioné: {texto}. ¿Está bien o ajusto el inicio?", esperar=False)
+        else:
+            acciones.hablar("Primero dime desde aquí para marcar el inicio.", esperar=False)
+        return True
+
+    # 6. Ajustar inicio si se pasó una palabra
+    if any(k in t for k in ("retrocede el inicio", "una palabra antes", "incluye mas atras", "incluye más atrás")):
+        texto = _estado_cita.ajustar_inicio(-1)
+        if texto:
+            acciones.hablar(f"Ajustado. Ahora dice: {texto}", esperar=False)
+        else:
+            acciones.hablar("No hay una selección activa para ajustar.", esperar=False)
+        return True
+
+    if any(k in t for k in ("adelanta el inicio", "quita una palabra", "recorta el inicio")):
+        texto = _estado_cita.ajustar_inicio(1)
+        if texto:
+            acciones.hablar(f"Ajustado. Ahora dice: {texto}", esperar=False)
+        else:
+            acciones.hablar("No hay una selección activa para ajustar.", esperar=False)
+        return True
+
+    # 7. Pegar cita formateada en Word
+    if any(k in t for k in ("pegalo como cita", "pégalo como cita", "inserta la cita", "cita en word", "pega la cita")):
+        if not _estado_cita.texto_seleccionado:
+            acciones.hablar("No tengo ninguna cita marcada para pegar.", esperar=False)
+            return True
+        try:
+            import office_control
+            office_control.insertar_cita_word(_estado_cita.texto_seleccionado)
+            acciones.hablar("Listo, inserté la cita en Word con formato.", esperar=False)
+        except Exception as e:
+            print(f"[Cita Word] Error: {e}")
+            acciones.hablar("No pude insertar la cita en Word. Verifica que el documento esté abierto.", esperar=False)
+        return True
+
+    return False

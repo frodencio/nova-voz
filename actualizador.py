@@ -6,8 +6,8 @@ import urllib.request
 import zipfile
 import acciones
 
-VERSION_ACTUAL = "1.0.0"
-URL_MANIFIESTO = ""  # Ej: "https://raw.githubusercontent.com/TU_USUARIO/nova-releases/main/version.json"
+VERSION_ACTUAL = "0.9.6"
+URL_MANIFIESTO = "https://raw.githubusercontent.com/frodencio/nova-voz/main/version.json"  # Ej: "https://raw.githubusercontent.com/TU_USUARIO/nova-releases/main/version.json"
 TIMEOUT_SEG = 8
 
 
@@ -82,3 +82,4 @@ def comprobar_y_avisar(descargar_si_hay=False):
         print(f"[Actualizador] Error descargando paquete: {e}")
         acciones.hablar(f"{mensaje} No pude descargar el paquete automáticamente.", esperar=False)
         return {"hay_actualizacion": True, "version": nueva_ver, "error": str(e)}
+

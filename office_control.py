@@ -2033,3 +2033,24 @@ def copiar_tabla_excel_a_word(ajustar_al_ancho_pagina=True, orientacion_horizont
         acciones.hablar("No pude copiar la tabla de Excel hacia Word.")
     finally:
         pythoncom.CoUninitialize()
+
+def insertar_cita_word(texto: str, fuente: str = "Georgia", tamano: float = 10.5):
+    import win32com.client as win32
+
+    word = win32.GetActiveObject("Word.Application")
+    sel = word.Selection
+
+    cita_limpia = texto.strip().strip('"').strip("\u201c").strip("\u201d")
+    sel.TypeParagraph()
+    rng = sel.Range
+    rng.Text = f"\u201c{cita_limpia}\u201d"
+
+    rng.Font.Name = fuente
+    rng.Font.Size = tamano
+    rng.Font.Italic = True
+    rng.ParagraphFormat.LeftIndent = 24
+
+    sel.SetRange(rng.End, rng.End)
+    sel.TypeParagraph()
+    sel.Font.Italic = False
+    sel.ParagraphFormat.LeftIndent = 0
