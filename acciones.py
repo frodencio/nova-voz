@@ -13,6 +13,7 @@ import win32com.client
 # --- CONFIGURACIÓN DE VOZ (NEURAL + RESPALDO OFFLINE SAPI) ---
 VOZ_NEURAL = "es-CL-CatalinaNeural"  # Opciones: "es-CL-LorenzoNeural", "es-MX-DaliaNeural"
 _voz_lock = threading.Lock()
+_hablando_evento = threading.Event()
 _hablando = False
 _detener_flag = False
 _pygame_listo = False
@@ -43,6 +44,17 @@ PALABRAS_NAVEGADOR = ("chrome", "edge", "firefox", "brave", "opera")
 # 1. MOTOR DE VOZ NATURAL Y CORTE INSTANTÁNEO
 # ==========================================
 
+def _set_hablando(estado: bool):
+    global _hablando
+    _hablando = bool(estado)
+    if estado:
+        _hablando_evento.set()
+    else:
+        _hablando_evento.clear()
+
+def esta_hablando() -> bool:
+    return _hablando_evento.is_set() or bool(_hablando)
+
 def _inicializar_pygame():
     global _pygame_listo
     if not _pygame_listo:
@@ -54,22 +66,21 @@ def _inicializar_pygame():
 
 def detener_voz():
     """Corta de inmediato cualquier lectura o respuesta en curso."""
-    global _detener_flag, _hablando
+    global _detener_flag
     _detener_flag = True
     try:
         if _pygame_listo and pygame.mixer.get_init():
             pygame.mixer.music.stop()
     except Exception:
         pass
-    _hablando = False
+    _set_hablando(False)
 
 async def _generar_mp3(texto, ruta_mp3):
     comunicador = edge_tts.Communicate(texto, VOZ_NEURAL, rate="+5%")
     await comunicador.save(ruta_mp3)
 
 def _reproducir_neural(texto):
-    """Genera y reproduce voz neural bloqueando solo el hilo de audio hasta terminar o pausar."""
-    global _hablando
+    """Genera y reproduce voz neural manteniendo _hablando activo hasta terminar."""
     _inicializar_pygame()
     if not _pygame_listo:
         return False
@@ -78,6 +89,7 @@ def _reproducir_neural(texto):
     ruta_mp3 = tmp.name
     tmp.close()
 
+    _set_hablando(True)
     try:
         asyncio.run(_generar_mp3(texto, ruta_mp3))
         if _detener_flag:
@@ -85,7 +97,6 @@ def _reproducir_neural(texto):
 
         pygame.mixer.music.load(ruta_mp3)
         pygame.mixer.music.play()
-        _hablando = True
 
         while pygame.mixer.music.get_busy() and not _detener_flag:
             time.sleep(0.05)
@@ -93,11 +104,9 @@ def _reproducir_neural(texto):
         if _detener_flag:
             pygame.mixer.music.stop()
 
-        _hablando = False
         return True
     except Exception as e:
         print(f"[Aviso Edge-TTS]: {e}")
-        _hablando = False
         return False
     finally:
         try:
@@ -110,14 +119,14 @@ def _reproducir_neural(texto):
                 os.remove(ruta_mp3)
         except Exception:
             pass
+        _set_hablando(False)
 
 def _reproducir_sapi(texto):
     """Voz local de Windows para cuando no hay conexión a internet."""
-    global _hablando
     pythoncom.CoInitialize()
+    _set_hablando(True)
     try:
         sapi = win32com.client.Dispatch("SAPI.SpVoice")
-        _hablando = True
         # 1 = SVSFAsync (permite interrumpir con detener_voz)
         sapi.Speak(texto, 1)
         while sapi.Status.RunningState == 2 and not _detener_flag:
@@ -127,7 +136,7 @@ def _reproducir_sapi(texto):
     except Exception as e:
         print(f"[Aviso SAPI]: {e}")
     finally:
-        _hablando = False
+        _set_hablando(False)
         pythoncom.CoUninitialize()
 
 def hablar(texto, esperar=True, usar_online=True):
@@ -142,16 +151,20 @@ def hablar(texto, esperar=True, usar_online=True):
 
     print(f"Nova: {texto_limpio}")
     _detener_flag = False
+    _set_hablando(True)
 
     def _tarea():
         with _voz_lock:
-            if _detener_flag:
-                return
-            exito = False
-            if usar_online:
-                exito = _reproducir_neural(texto_limpio)
-            if not exito and not _detener_flag:
-                _reproducir_sapi(texto_limpio)
+            try:
+                if _detener_flag:
+                    return
+                exito = False
+                if usar_online:
+                    exito = _reproducir_neural(texto_limpio)
+                if not exito and not _detener_flag:
+                    _reproducir_sapi(texto_limpio)
+            finally:
+                _set_hablando(False)
 
     if esperar:
         _tarea()
@@ -286,7 +299,6 @@ def _formatear_bloque(inicio, tamano=TAMANO_BLOQUE, es_continuacion=False):
 def listar_contenido(ruta, solo_carpetas=False, solo_archivos=False, tamano_bloque=TAMANO_BLOQUE):
     """Guarda todos los elementos en memoria y lee el primer bloque numerado."""
     global ultimos_elementos, _indice_lectura, _etiqueta_lugar_actual
-    detener_voz()
 
     if not ruta or not os.path.isdir(ruta):
         hablar("No encontré esa carpeta.")
@@ -324,11 +336,10 @@ def listar_contenido(ruta, solo_carpetas=False, solo_archivos=False, tamano_bloq
         return
 
     texto_bloque = _formatear_bloque(0, tamano=tamano_bloque, es_continuacion=False)
-    hablar(texto_bloque, esperar=False)
+    hablar(texto_bloque, esperar=True)
 
 def leer_siguientes_elementos(tamano_bloque=TAMANO_BLOQUE):
     """Lee el siguiente bloque de elementos guardados manteniendo su número original."""
-    detener_voz()
     if not ultimos_elementos:
         hablar("No hay una lista activa para continuar. Primero pídeme leer las carpetas o archivos.")
         return
@@ -338,11 +349,10 @@ def leer_siguientes_elementos(tamano_bloque=TAMANO_BLOQUE):
         return
 
     texto_bloque = _formatear_bloque(_indice_lectura, tamano=tamano_bloque, es_continuacion=True)
-    hablar(texto_bloque, esperar=False)
+    hablar(texto_bloque, esperar=True)
 
 def abrir_ruta(ruta):
     """Abre una carpeta o archivo con su programa predeterminado en Windows."""
-    detener_voz()
     if not ruta or not os.path.exists(ruta):
         hablar("Ese archivo o carpeta ya no existe.")
         return
@@ -361,7 +371,6 @@ def abrir_ruta(ruta):
 
 def crear_carpeta(nombre, ruta_base=None):
     """Crea una carpeta nueva en la carpeta activa o en el Escritorio."""
-    detener_voz()
     limpio = "".join(c for c in nombre if c not in '<>:"/\\|?*').strip()
     if not limpio:
         hablar("El nombre de la carpeta no es válido.")
@@ -386,7 +395,6 @@ def crear_carpeta(nombre, ruta_base=None):
 
 def ir_al_escritorio():
     """Minimiza todas las ventanas para despejar la pantalla y volver al Escritorio."""
-    detener_voz()
     try:
         shell = win32com.client.Dispatch("Shell.Application")
         shell.MinimizeAll()
@@ -399,14 +407,12 @@ def ir_al_escritorio():
 
 def volver_atras():
     """Retrocede a la carpeta o página web anterior (Alt + Flecha Izquierda)."""
-    detener_voz()
     auto.SendKeys('{Alt}{Left}')
     time.sleep(0.5)
     leer_ventana_activa()
 
 def subir_nivel():
     """Sube a la carpeta contenedora superior en el Explorador (Alt + Flecha Arriba)."""
-    detener_voz()
     if obtener_ruta_carpeta_activa():
         auto.SendKeys('{Alt}{Up}')
         time.sleep(0.5)
@@ -416,7 +422,6 @@ def subir_nivel():
 
 def cerrar_pestana():
     """Cierra solo la pestaña actual (Ctrl + W) en navegadores o Explorador con pestañas."""
-    detener_voz()
     try:
         with auto.UIAutomationInitializerInThread():
             ventana = auto.GetForegroundControl()
@@ -435,7 +440,6 @@ def cerrar_pestana():
 
 def cerrar_ventana():
     """Cierra la ventana activa protegiendo el Escritorio y la propia consola del asistente."""
-    detener_voz()
     try:
         with auto.UIAutomationInitializerInThread():
             ventana = auto.GetForegroundControl()
@@ -456,14 +460,13 @@ def cerrar_ventana():
 
         auto.SendKeys('{Alt}{F4}')
         time.sleep(0.5)
-        hablar(f"Ventana cerrada.")
+        hablar("Ventana cerrada.")
         leer_ventana_activa()
     except Exception:
         hablar("No pude cerrar la ventana.")
 
 def cambiar_ventana():
     """Alterna a la ventana anterior abierta (Alt + Tab)."""
-    detener_voz()
     auto.SendKeys('{Alt}{Tab}')
     time.sleep(0.5)
     leer_ventana_activa()
