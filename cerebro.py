@@ -10,9 +10,23 @@ from pathlib import Path
 import requests
 import acciones
 import clima
+import gestor_ventanas
 import lector_pdf
 import navegador_web
 import office_control
+from portapapeles_citas import EstadoCita
+
+try:
+    import adaptador_apps
+    ADAPTADOR_APPS_DISPONIBLE = True
+except ImportError:
+    ADAPTADOR_APPS_DISPONIBLE = False
+
+try:
+    import memoria_apps
+    MEMORIA_APPS_DISPONIBLE = True
+except ImportError:
+    MEMORIA_APPS_DISPONIBLE = False
 
 try:
     import actualizador
@@ -46,6 +60,9 @@ _confirmacion_apagar_pendiente = False
 _ultimo_dictado = ""
 _dictado_seleccionado = False
 _ultimos_documentos_word = []
+_estado_cita = EstadoCita()
+_ultimas_ventanas = []
+_VENTANAS_CACHE = []
 
 PROMPT_SISTEMA = """
 Eres el cerebro de 'Nova', un asistente de Windows controlado por voz para un dueno de empresa con discapacidad visual.
@@ -80,6 +97,9 @@ ACCIONES DISPONIBLES Y FORMATO JSON:
 - {"accion": "crear_carpeta", "nombre": "texto"} -> crear carpeta nueva.
 - {"accion": "abrir_numero", "numero": 1} -> abrir carpeta o archivo de la lista en memoria por su posicion (1, 2, 3...).
 - {"accion": "abrir_nombre", "nombre": "texto"} -> abrir carpeta o archivo por su nombre.
+- {"accion": "abrir_app", "nombre": "whatsapp"} -> abrir o enfocar una aplicacion externa.
+- {"accion": "leer_mensajes_app"} -> intentar leer los mensajes visibles de la aplicacion activa.
+- {"accion": "aprender_app", "clave": "whatsapp", "lanzador": "", "estrategia": "", "notas": ""} -> guardar receta de uso para una app.
 - {"accion": "ir_escritorio"} -> minimizar todo o ir al escritorio.
 - {"accion": "volver_atras"} -> retroceder a la carpeta o pagina anterior.
 - {"accion": "subir_nivel"} -> subir a la carpeta padre/superior.
@@ -141,6 +161,36 @@ class _SYSTEM_POWER_STATUS(ctypes.Structure):
         ("BatteryLifeTime", ctypes.c_ulong),
         ("BatteryFullLifeTime", ctypes.c_ulong),
     ]
+
+
+def limpiar_texto(texto):
+    texto = str(texto or "").lower().strip()
+    return "".join(
+        c for c in unicodedata.normalize("NFD", texto)
+        if unicodedata.category(c) != "Mn"
+    )
+
+
+def _normalizar_comando_ventanas(texto: str) -> str:
+    t = limpiar_texto(texto)
+    t = re.sub(r"\bventas\b", "ventanas", t)
+    t = re.sub(r"\babirtas\b", "abiertas", t)
+    t = re.sub(r"\bexel\b", "excel", t)
+    return t
+
+
+def _limpiar_para_voz(texto):
+    limpio = re.sub(r"[*#`_~]+", "", str(texto))
+    limpio = re.sub(r"\s+", " ", limpio).strip()
+    return limpio
+
+
+def _registrar_turno(rol, contenido):
+    if not contenido:
+        return
+    _historial_charla.append({"rol": rol, "texto": contenido[:220]})
+    if len(_historial_charla) > _MAX_HISTORIAL:
+        del _historial_charla[:-_MAX_HISTORIAL]
 
 
 def obtener_mensaje_hora():
@@ -289,9 +339,7 @@ def _insertar_estructura_word(tipo, contenido="", subtitulo_extra=""):
 
     try:
         if app.Documents.Count == 0:
-            doc = app.Documents.Add()
-        else:
-            doc = app.ActiveDocument
+            app.Documents.Add()
         app.Visible = True
         sel = app.Selection
         tipo_limpio = limpiar_texto(tipo)
@@ -588,6 +636,32 @@ def _leer_dictado():
     acciones.hablar(_ultimo_dictado, esperar=False)
 
 
+def obtener_gemini_api_key():
+    clave_env = os.environ.get("GEMINI_API_KEY", "").strip()
+    if clave_env:
+        return clave_env
+
+    base_local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    carpeta_nova = Path(base_local) / "Nova"
+    ruta_config = carpeta_nova / "config.json"
+
+    try:
+        carpeta_nova.mkdir(parents=True, exist_ok=True)
+        if not ruta_config.exists():
+            plantilla = {"gemini_api_key": ""}
+            ruta_config.write_text(json.dumps(plantilla, indent=2, ensure_ascii=False), encoding="utf-8")
+            return ""
+
+        datos = json.loads(ruta_config.read_text(encoding="utf-8"))
+        clave_json = str(datos.get("gemini_api_key", "")).strip()
+        if clave_json and clave_json != "PEGA_AQUI_TU_CLAVE":
+            return clave_json
+    except (OSError, json.JSONDecodeError):
+        return ""
+
+    return ""
+
+
 def _reformular_dictado(estilo="claro y natural"):
     global _ultimo_dictado, _dictado_seleccionado
     if not _ultimo_dictado:
@@ -634,52 +708,96 @@ def _buscar_actualizaciones_online():
     actualizador.comprobar_y_avisar()
 
 
-def obtener_gemini_api_key():
-    clave_env = os.environ.get("GEMINI_API_KEY", "").strip()
-    if clave_env:
-        return clave_env
-
-    base_local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-    carpeta_nova = Path(base_local) / "Nova"
-    ruta_config = carpeta_nova / "config.json"
-
-    try:
-        carpeta_nova.mkdir(parents=True, exist_ok=True)
-        if not ruta_config.exists():
-            plantilla = {"gemini_api_key": ""}
-            ruta_config.write_text(json.dumps(plantilla, indent=2, ensure_ascii=False), encoding="utf-8")
-            return ""
-
-        datos = json.loads(ruta_config.read_text(encoding="utf-8"))
-        clave_json = str(datos.get("gemini_api_key", "")).strip()
-        if clave_json and clave_json != "PEGA_AQUI_TU_CLAVE":
-            return clave_json
-    except (OSError, json.JSONDecodeError):
-        return ""
-
-    return ""
+def _obtener_lista_ventanas_segura():
+    if hasattr(gestor_ventanas, "listar_ventanas"):
+        return gestor_ventanas.listar_ventanas()
+    if hasattr(gestor_ventanas, "listar_ventanas_abiertas"):
+        return gestor_ventanas.listar_ventanas_abiertas()
+    return []
 
 
-def limpiar_texto(texto):
-    texto = str(texto or "").lower().strip()
-    return "".join(
-        c for c in unicodedata.normalize("NFD", texto)
-        if unicodedata.category(c) != "Mn"
+def _enfocar_ventana_segura(v, objetivo=""):
+    hwnd = v.get("hwnd") if isinstance(v, dict) else getattr(v, "hwnd", None)
+    if hwnd is not None and hasattr(gestor_ventanas, "enfocar_ventana"):
+        try:
+            gestor_ventanas.enfocar_ventana(hwnd)
+            return True
+        except TypeError:
+            pass
+    if objetivo and hasattr(gestor_ventanas, "enfocar_ventana"):
+        try:
+            gestor_ventanas.enfocar_ventana(objetivo)
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def _abrir_o_enfocar_app_adaptativo(nombre_app: str):
+    objetivo = (nombre_app or "").strip()
+    if not objetivo:
+        acciones.hablar("No indiqué qué aplicación abrir.", esperar=False)
+        return
+
+    receta = memoria_apps.obtener_receta(objetivo) if MEMORIA_APPS_DISPONIBLE else None
+    if receta and receta.get("lanzador"):
+        lanzador = receta["lanzador"]
+        try:
+            if ":" in lanzador and not os.path.exists(lanzador):
+                os.startfile(lanzador)
+            else:
+                subprocess.Popen(["cmd", "/c", "start", "", lanzador], shell=False)
+            acciones.hablar(f"Abriendo {objetivo} según su receta guardada.", esperar=False)
+            return
+        except Exception as e:
+            print(f"[Receta app] Error usando lanzador {lanzador}: {e}")
+
+    if ADAPTADOR_APPS_DISPONIBLE and hasattr(adaptador_apps, "abrir_o_enfocar_app"):
+        ok, msg = adaptador_apps.abrir_o_enfocar_app(objetivo)
+        acciones.hablar(msg, esperar=False)
+        return
+
+    ventanas = _obtener_lista_ventanas_segura()
+    obj_norm = limpiar_texto(objetivo)
+    for v in ventanas:
+        titulo = limpiar_texto(v.get("titulo", "") if isinstance(v, dict) else str(v))
+        proc = limpiar_texto(v.get("proceso", "") if isinstance(v, dict) else "")
+        if obj_norm in titulo or obj_norm in proc:
+            if _enfocar_ventana_segura(v, objetivo):
+                acciones.hablar(f"Cambiando a {v.get('titulo', objetivo)}.", esperar=False)
+                return
+
+    acciones.hablar(f"No pude abrir {objetivo} en este momento.", esperar=False)
+
+
+def _leer_mensajes_app_adaptativo():
+    texto_uia = ""
+    if ADAPTADOR_APPS_DISPONIBLE and hasattr(adaptador_apps, "leer_mensajes_ventana_activa"):
+        texto_uia = adaptador_apps.leer_mensajes_ventana_activa()
+
+    if texto_uia:
+        acciones.hablar(f"Esto es lo que veo en la ventana activa: {texto_uia}", esperar=False)
+        return
+
+    acciones.hablar(
+        "No logré leer los mensajes directamente desde la accesibilidad de esta aplicación. "
+        "Si desea, puede indicarme cómo leerla para guardar una receta.",
+        esperar=False
     )
 
 
-def _limpiar_para_voz(texto):
-    limpio = re.sub(r"[*#`_~]+", "", str(texto))
-    limpio = re.sub(r"\s+", " ", limpio).strip()
-    return limpio
-
-
-def _registrar_turno(rol, contenido):
-    if not contenido:
+def _aprender_app_por_voz(clave="", lanzador="", estrategia="", notas=""):
+    if not MEMORIA_APPS_DISPONIBLE:
+        acciones.hablar("El módulo de memoria de aplicaciones no está disponible.", esperar=False)
         return
-    _historial_charla.append({"rol": rol, "texto": contenido[:220]})
-    if len(_historial_charla) > _MAX_HISTORIAL:
-        del _historial_charla[:-_MAX_HISTORIAL]
+    clave_limpia = limpiar_texto(clave) or "app_general"
+    receta = memoria_apps.aprender_receta(
+        clave_limpia,
+        lanzador=lanzador or None,
+        estrategia_lectura=estrategia or None,
+        notas=notas or None,
+    )
+    acciones.hablar(f"Listo, guardé la receta para {clave_limpia}.", esperar=False)
 
 
 def _iniciar_flujo_tabla_paso_a_paso(titulo=""):
@@ -798,12 +916,11 @@ def _listar_subcarpetas_en(ruta):
     if not ruta or not os.path.isdir(ruta):
         return []
     try:
-        subs = sorted(
+        return sorted(
             [os.path.join(ruta, d) for d in os.listdir(ruta)
              if not d.startswith(".") and os.path.isdir(os.path.join(ruta, d))],
             key=lambda p: os.path.basename(p).lower()
         )
-        return subs
     except Exception:
         return []
 
@@ -1041,6 +1158,18 @@ def ejecutar_json_ia(datos, comando_crudo=""):
 
     elif accion == "buscar_actualizaciones":
         _buscar_actualizaciones_online()
+
+    elif accion == "abrir_app":
+        _abrir_o_enfocar_app_adaptativo(str(datos.get("nombre", "")).strip())
+    elif accion == "leer_mensajes_app":
+        _leer_mensajes_app_adaptativo()
+    elif accion == "aprender_app":
+        _aprender_app_por_voz(
+            clave=str(datos.get("clave", "")).strip(),
+            lanzador=str(datos.get("lanzador", "")).strip(),
+            estrategia=str(datos.get("estrategia", "")).strip(),
+            notas=str(datos.get("notas", "")).strip(),
+        )
 
     elif accion == "abrir_word":
         _abrir_aplicacion_word()
@@ -1356,8 +1485,144 @@ def _extraer_ciudad_clima(comando):
     return None
 
 
+def manejar_comando_ventanas_y_citas(cmd_limpio: str):
+    global _ultimas_ventanas
+    t = _normalizar_comando_ventanas(cmd_limpio)
+
+    if any(k in t for k in ("que ventanas", "lista ventanas", "listar ventanas", "ventanas abiertas", "muestrame las ventanas", "dime las ventanas")):
+        _ultimas_ventanas = _obtener_lista_ventanas_segura()
+        if hasattr(gestor_ventanas, "resumir_ventanas_voz") and _ultimas_ventanas and isinstance(_ultimas_ventanas[0], dict) and "tipo" in _ultimas_ventanas[0]:
+            msg = gestor_ventanas.resumir_ventanas_voz(_ultimas_ventanas)
+        elif hasattr(gestor_ventanas, "describir_ventanas_abiertas"):
+            msg = gestor_ventanas.describir_ventanas_abiertas()
+        else:
+            titulos = [v.get("titulo", "") if isinstance(v, dict) else str(v) for v in _ultimas_ventanas[:8]]
+            msg = "Tienes abiertas: " + ", ".join(x for x in titulos if x) if titulos else "No encontré ventanas abiertas visibles."
+        acciones.detener_voz()
+        acciones.hablar(msg, esperar=False)
+        return True
+
+    for i in range(1, 10):
+        if f"ventana {i}" in t or (f"la {i}" in t and "ventana" in t):
+            ventanas = _ultimas_ventanas or _obtener_lista_ventanas_segura()
+            if i <= len(ventanas):
+                v = ventanas[i - 1]
+                titulo = v.get("titulo", "ventana") if isinstance(v, dict) else str(v)
+                tipo = v.get("tipo", "ventana") if isinstance(v, dict) else "ventana"
+                if _enfocar_ventana_segura(v, titulo):
+                    acciones.detener_voz()
+                    acciones.hablar(f"Cambiando a {tipo}: {titulo[:35]}.", esperar=False)
+                    return True
+
+    mapa_tipos = {
+        "word": "Word",
+        "excel": "Excel",
+        "carpeta": "Carpeta",
+        "navegador": "Navegador",
+        "chrome": "Navegador",
+        "edge": "Navegador",
+    }
+    if any(t.startswith(p) for p in ("ve a ", "cambia a ", "cambiame a ", "ir a ", "enfoca ")):
+        for clave, tipo in mapa_tipos.items():
+            if clave in t:
+                ventanas = _obtener_lista_ventanas_segura()
+                match = next((v for v in ventanas if isinstance(v, dict) and v.get("tipo") == tipo), None)
+                if match and _enfocar_ventana_segura(match, clave):
+                    acciones.detener_voz()
+                    acciones.hablar(f"Cambiando a {tipo}.", esperar=False)
+                    return True
+
+    if any(k in t for k in ("copia desde aqui", "desde aqui", "marcar inicio")):
+        frag = _estado_cita.marcar_inicio(offset_retroceso=1)
+        if frag:
+            acciones.hablar(f"Inicio marcado cerca de: {frag[:60]}. Sigue hasta decir hasta aquí.", esperar=False)
+        else:
+            acciones.hablar("Aún no tengo fragmentos dictados o leídos para marcar inicio.", esperar=False)
+        return True
+
+    if any(k in t for k in ("hasta aqui", "terminar cita", "fin de cita")):
+        texto = _estado_cita.marcar_fin()
+        if texto:
+            acciones.hablar(f"Seleccioné: {texto}. ¿Está bien o ajusto el inicio?", esperar=False)
+        else:
+            acciones.hablar("Primero dime desde aquí para marcar el inicio.", esperar=False)
+        return True
+
+    if any(k in t for k in ("retrocede el inicio", "una palabra antes", "incluye mas atras")):
+        texto = _estado_cita.ajustar_inicio(-1)
+        if texto:
+            acciones.hablar(f"Ajustado. Ahora dice: {texto}", esperar=False)
+        else:
+            acciones.hablar("No hay una selección activa para ajustar.", esperar=False)
+        return True
+
+    if any(k in t for k in ("adelanta el inicio", "quita una palabra", "recorta el inicio")):
+        texto = _estado_cita.ajustar_inicio(1)
+        if texto:
+            acciones.hablar(f"Ajustado. Ahora dice: {texto}", esperar=False)
+        else:
+            acciones.hablar("No hay una selección activa para ajustar.", esperar=False)
+        return True
+
+    if any(k in t for k in ("pegalo como cita", "inserta la cita", "cita en word", "pega la cita")):
+        if not _estado_cita.texto_seleccionado:
+            acciones.hablar("No tengo ninguna cita marcada para pegar.", esperar=False)
+            return True
+        try:
+            office_control.insertar_cita_word(_estado_cita.texto_seleccionado)
+            acciones.hablar("Listo, inserté la cita en Word con formato.", esperar=False)
+        except Exception as e:
+            print(f"[Cita Word] Error: {e}")
+            acciones.hablar("No pude insertar la cita en Word. Verifica que el documento esté abierto.", esperar=False)
+        return True
+
+    return False
+
+
+def _interceptar_ventanas_y_apps_local(comando_crudo: str):
+    global _VENTANAS_CACHE
+    t = _normalizar_comando_ventanas(comando_crudo)
+
+    if manejar_comando_ventanas_y_citas(t):
+        return "ok"
+
+    if contiene_alguna(t, ["lee los mensajes", "leeme los mensajes", "mensajes de whatsapp", "leer whatsapp"]):
+        _leer_mensajes_app_adaptativo()
+        return "ok"
+
+    m_obj = re.search(
+        r"^(?:abre|abrir|cambia|cambiar|cambiame|ve|ir|enfoca|enfocar|muestra|muestrame|pon)\s+(?:a\s+|al\s+|la\s+ventana\s+de\s+|el\s+programa\s+de\s+|la\s+app\s+de\s+|la\s+aplicacion\s+de\s+)?(.+)$",
+        t
+    )
+    if m_obj:
+        objetivo = m_obj.group(1).strip(" .")
+        if objetivo.startswith(("un nuevo", "una nueva", "hoja en blanco", "documento nuevo", "excel", "word")):
+            return None
+        ventanas = _obtener_lista_ventanas_segura()
+        _VENTANAS_CACHE = ventanas
+        for v in ventanas:
+            if isinstance(v, dict):
+                titulo = limpiar_texto(v.get("titulo", ""))
+                tipo = limpiar_texto(v.get("tipo", ""))
+                proc = limpiar_texto(v.get("proceso", ""))
+            else:
+                titulo, tipo, proc = limpiar_texto(str(v)), "", ""
+            if objetivo in titulo or objetivo in tipo or objetivo in proc:
+                titulo_real = v.get("titulo", objetivo) if isinstance(v, dict) else objetivo
+                if _enfocar_ventana_segura(v, objetivo):
+                    acciones.detener_voz()
+                    acciones.hablar(f"Cambiando a {titulo_real[:45]}.", esperar=False)
+                    return "ok"
+
+        if "whatsapp" in objetivo:
+            _abrir_o_enfocar_app_adaptativo(objetivo)
+            return "ok"
+
+    return None
+
+
 def procesar_por_reglas(comando_crudo):
-    comando = limpiar_texto(comando_crudo)
+    comando = _normalizar_comando_ventanas(comando_crudo)
     ruta_actual = acciones.obtener_ruta_carpeta_activa()
 
     if contiene_alguna(comando, ["buscar actualizaciones", "revisar actualizaciones", "hay actualizaciones", "actualizar nova"]):
@@ -1382,12 +1647,12 @@ def procesar_por_reglas(comando_crudo):
         _insertar_estructura_word("titulo", contenido=comando_crudo.strip()[m_titulo.end():].strip())
         return "ok"
 
-    m_sub = re.search(r"^(?:pon|poner|agrega|agregar)?\s*(?:un\s+)?subtitulo(?:\s*:|\s+)", limpiar_texto(comando_crudo))
+    m_sub = re.search(r"^(?:pon|poner|agrega|agregar)?\s*(?:un\s+)?subtitulo(?:\s*:|\s+)", comando)
     if comando.startswith(("subtitulo ", "subtitulo:", "pon subtitulo", "poner subtitulo", "agrega subtitulo", "agregar subtitulo")) and m_sub:
         _insertar_estructura_word("subtitulo", contenido=comando_crudo.strip()[m_sub.end():].strip())
         return "ok"
 
-    m_par = re.search(r"^(?:escribe|escribir|agrega|agregar)?\s*(?:un\s+)?parrafo(?:\s*:|\s+)", limpiar_texto(comando_crudo))
+    m_par = re.search(r"^(?:escribe|escribir|agrega|agregar)?\s*(?:un\s+)?parrafo(?:\s*:|\s+)", comando)
     if comando.startswith(("parrafo ", "parrafo:", "escribe parrafo", "escribir parrafo")) and m_par:
         _insertar_estructura_word("parrafo", contenido=comando_crudo.strip()[m_par.end():].strip())
         return "ok"
@@ -1639,7 +1904,7 @@ def procesar_por_reglas(comando_crudo):
 
 
 def procesar_comando(comando_crudo, modo_online=True):
-    cmd_limpio = limpiar_texto(comando_crudo)
+    cmd_limpio = _normalizar_comando_ventanas(comando_crudo)
 
     if _confirmacion_apagar_pendiente and _manejar_confirmacion_apagado(comando_crudo):
         return "ok"
@@ -1662,6 +1927,10 @@ def procesar_comando(comando_crudo, modo_online=True):
     if _estado_guardado_pendiente and _manejar_respuesta_guardado_pendiente(comando_crudo):
         return "ok"
 
+    res_local = _interceptar_ventanas_y_apps_local(comando_crudo)
+    if res_local is not None:
+        return res_local
+
     datos_ia = None
     if modo_online:
         print("[IA] Consultando Gemini...")
@@ -1677,100 +1946,3 @@ def procesar_comando(comando_crudo, modo_online=True):
             return resultado
 
     return procesar_por_reglas(comando_crudo)
-
-import gestor_ventanas
-from portapapeles_citas import EstadoCita
-
-_estado_cita = EstadoCita()
-_ultimas_ventanas = []
-
-
-def manejar_comando_ventanas_y_citas(cmd_limpio: str):
-    global _ultimas_ventanas
-    t = (cmd_limpio or "").strip().lower()
-
-    # 1. Listar / resumir ventanas
-    if any(k in t for k in ("que ventanas", "qué ventanas", "lista ventanas", "listar ventanas", "ventanas abiertas")):
-        _ultimas_ventanas = gestor_ventanas.listar_ventanas()
-        acciones.hablar(gestor_ventanas.resumir_ventanas_voz(_ultimas_ventanas), esperar=False)
-        return True
-
-    # 2. Cambiar a ventana por número ("ve a la ventana 2", "ventana 1")
-    for i in range(1, 10):
-        if f"ventana {i}" in t or f"la {i}" in t and "ventana" in t:
-            ventanas = _ultimas_ventanas or gestor_ventanas.listar_ventanas()
-            if i <= len(ventanas):
-                v = ventanas[i - 1]
-                gestor_ventanas.enfocar_ventana(v["hwnd"])
-                acciones.hablar(f"Cambiando a {v['tipo']}: {v['titulo'][:35]}.", esperar=False)
-                return True
-
-    # 3. Cambiar a ventana por tipo ("cambia a word", "ve al navegador", "abre excel", "carpeta")
-    mapa_tipos = {
-        "word": "Word",
-        "excel": "Excel",
-        "carpeta": "Carpeta",
-        "navegador": "Navegador",
-        "chrome": "Navegador",
-        "edge": "Navegador",
-    }
-    if any(t.startswith(p) for p in ("ve a ", "cambia a ", "cambiame a ", "cámbiame a ", "ir a ", "enfoca ")):
-        for clave, tipo in mapa_tipos.items():
-            if clave in t:
-                ventanas = gestor_ventanas.listar_ventanas()
-                match = next((v for v in ventanas if v["tipo"] == tipo), None)
-                if match:
-                    gestor_ventanas.enfocar_ventana(match["hwnd"])
-                    acciones.hablar(f"Cambiando a {tipo}.", esperar=False)
-                    return True
-
-    # 4. Marcar inicio de cita ("copia desde aqui", "cita desde aqui")
-    if any(k in t for k in ("copia desde aqui", "copia desde aquí", "desde aqui", "desde aquí", "marcar inicio")):
-        frag = _estado_cita.marcar_inicio(offset_retroceso=1)
-        if frag:
-            acciones.hablar(f"Inicio marcado cerca de: {frag[:60]}. Sigue hasta decir hasta aquí.", esperar=False)
-        else:
-            acciones.hablar("Aún no tengo fragmentos dictados o leídos para marcar inicio.", esperar=False)
-        return True
-
-    # 5. Marcar fin de cita y leer selección
-    if any(k in t for k in ("hasta aqui", "hasta aquí", "terminar cita", "fin de cita")):
-        texto = _estado_cita.marcar_fin()
-        if texto:
-            acciones.hablar(f"Seleccioné: {texto}. ¿Está bien o ajusto el inicio?", esperar=False)
-        else:
-            acciones.hablar("Primero dime desde aquí para marcar el inicio.", esperar=False)
-        return True
-
-    # 6. Ajustar inicio si se pasó una palabra
-    if any(k in t for k in ("retrocede el inicio", "una palabra antes", "incluye mas atras", "incluye más atrás")):
-        texto = _estado_cita.ajustar_inicio(-1)
-        if texto:
-            acciones.hablar(f"Ajustado. Ahora dice: {texto}", esperar=False)
-        else:
-            acciones.hablar("No hay una selección activa para ajustar.", esperar=False)
-        return True
-
-    if any(k in t for k in ("adelanta el inicio", "quita una palabra", "recorta el inicio")):
-        texto = _estado_cita.ajustar_inicio(1)
-        if texto:
-            acciones.hablar(f"Ajustado. Ahora dice: {texto}", esperar=False)
-        else:
-            acciones.hablar("No hay una selección activa para ajustar.", esperar=False)
-        return True
-
-    # 7. Pegar cita formateada en Word
-    if any(k in t for k in ("pegalo como cita", "pégalo como cita", "inserta la cita", "cita en word", "pega la cita")):
-        if not _estado_cita.texto_seleccionado:
-            acciones.hablar("No tengo ninguna cita marcada para pegar.", esperar=False)
-            return True
-        try:
-            import office_control
-            office_control.insertar_cita_word(_estado_cita.texto_seleccionado)
-            acciones.hablar("Listo, inserté la cita en Word con formato.", esperar=False)
-        except Exception as e:
-            print(f"[Cita Word] Error: {e}")
-            acciones.hablar("No pude insertar la cita en Word. Verifica que el documento esté abierto.", esperar=False)
-        return True
-
-    return False

@@ -86,7 +86,4 @@ def comprobar_y_avisar(descargar_si_hay=False):
 
 
 
-<<<<<<< HEAD
 
-=======
->>>>>>> 4b417786785a7b7437459480cda2daf41f6600af
