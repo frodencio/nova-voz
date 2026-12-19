@@ -5,12 +5,15 @@ import winsound
 import speech_recognition as sr
 import acciones
 import cerebro
+from anti_eco import GuardiaAntiEco
 from oido import OidoHibrido, hay_internet
 
 NOMBRE_ASISTENTE = "nova"
 VENTANA_SEGUIMIENTO_SEG = 6.0  # Segundos que espera tras responder por si hay otra pregunta
 MAX_REPREGUNTAS = 3           # Máximo de turnos seguidos antes de volver a esperar "Oye Nova"
 PALABRAS_FIN = ("listo", "nada más", "nada mas", "eso es todo", "gracias", "chao", "adiós", "adios")
+
+guardia_eco = GuardiaAntiEco(cooldown_seg=0.8, ventana_seg=10.0)
 
 
 def _resolver_ruta_modelo(nombre_carpeta="modelo_es"):
@@ -22,10 +25,18 @@ def _resolver_ruta_modelo(nombre_carpeta="modelo_es"):
     return str(candidata) if candidata.exists() else nombre_carpeta
 
 
+def _hablar_seguro(texto, esperar=False):
+    guardia_eco.iniciar_habla(texto)
+    try:
+        acciones.hablar(texto, esperar=esperar)
+    finally:
+        guardia_eco.terminar_habla()
+
+
 def _esperar_fin_de_voz(timeout_max=30.0):
-    """Espera a que termine de hablar antes de abrir el micrófono para no captar su propia voz."""
+    """Espera a que termine de hablar y el cooldown anti-eco antes de abrir el micrófono."""
     inicio = time.time()
-    while getattr(acciones, "_hablando", False):
+    while getattr(acciones, "_hablando", False) or guardia_eco.debe_ignorar_audio():
         if time.time() - inicio > timeout_max:
             break
         time.sleep(0.05)
@@ -43,6 +54,8 @@ def _escuchar_repregunta(oido, modo_online, segundos=VENTANA_SEGUIMIENTO_SEG):
     if not modo_online:
         return "", False
 
+    _esperar_fin_de_voz()
+
     recon = oido.reconocedor_online
     print(f"[SEGUIMIENTO] Escuchando {segundos:.0f}s por si tienes otra pregunta...")
     try:
@@ -54,8 +67,13 @@ def _escuchar_repregunta(oido, modo_online, segundos=VENTANA_SEGUIMIENTO_SEG):
                 oido._calibrado = True
 
             audio = recon.listen(fuente, timeout=segundos, phrase_time_limit=14)
+            if guardia_eco.debe_ignorar_audio():
+                return "", False
             texto = recon.recognize_google(audio, language="es-CL")
             limpio = texto.lower().strip()
+            if guardia_eco.es_eco_texto(limpio):
+                print(f"[ANTI-ECO] Ignorada repregunta eco: {limpio}")
+                return "", False
             print(f"Usuario (Seguimiento): {limpio}")
             return limpio, False
     except sr.WaitTimeoutError:
@@ -76,13 +94,13 @@ def _ejecutar_turno(oido, orden, modo_online):
     if estado == "salir":
         return modo_online, "salir"
     if estado == "offline":
-        acciones.hablar("Cambiado a modo sin internet.")
+        _hablar_seguro("Cambiado a modo sin internet.")
         return False, "fin_seguimiento"
     if estado == "online":
         if hay_internet():
-            acciones.hablar("Cambiado a modo en línea.")
+            _hablar_seguro("Cambiado a modo en línea.")
             return True, "fin_seguimiento"
-        acciones.hablar("No hay conexión a internet disponible.")
+        _hablar_seguro("No hay conexión a internet disponible.")
         return modo_online, "fin_seguimiento"
 
     return modo_online, "continuar"
@@ -96,12 +114,13 @@ def _bucle_principal():
     modo_online = hay_internet()
 
     estado_red = "en línea" if modo_online else "sin internet"
-    acciones.hablar(
+    _hablar_seguro(
         f"Asistente {NOMBRE_ASISTENTE} listo en modo {estado_red}. Di oye {NOMBRE_ASISTENTE} cuando me necesites."
     )
 
     while True:
-        # 1. Espera en silencio hasta escuchar su nombre
+        # 1. Espera en silencio hasta escuchar su nombre (evitando eco inmediato)
+        _esperar_fin_de_voz()
         oido.esperar_activacion()
         acciones.detener_voz()
 
@@ -110,16 +129,19 @@ def _bucle_principal():
 
         if fallo_red and modo_online:
             modo_online = False
-            acciones.hablar("Se perdió la conexión. Cambiando a modo sin internet. Repite tu orden.")
+            _hablar_seguro("Se perdió la conexión. Cambiando a modo sin internet. Repite tu orden.")
             continue
 
         if not orden:
-            # Pitido grave: avisa que no escuchó ninguna orden y vuelve a dormir
             winsound.Beep(400, 180)
             continue
 
+        if guardia_eco.es_eco_texto(orden):
+            print(f"[ANTI-ECO] Ignorada orden eco: {orden}")
+            continue
+
         if _es_cierre_charla(orden):
-            acciones.hablar("De acuerdo, aquí quedo.")
+            _hablar_seguro("De acuerdo, aquí quedo.")
             continue
 
         modo_online, senal = _ejecutar_turno(oido, orden, modo_online)
@@ -139,7 +161,7 @@ def _bucle_principal():
             if not seguimiento:
                 break
             if _es_cierre_charla(seguimiento):
-                acciones.hablar("Listo.")
+                _hablar_seguro("Listo.")
                 break
 
             for palabra in oido.palabras_activacion:
@@ -168,7 +190,7 @@ def iniciar():
         except Exception as e:
             print(f"[Error crítico recuperado en Nova]: {e}")
             try:
-                acciones.hablar("Ocurrió un inconveniente técnico. Reiniciando escucha en 3 segundos.", esperar=True)
+                _hablar_seguro("Ocurrió un inconveniente técnico. Reiniciando escucha en 3 segundos.", esperar=True)
             except Exception:
                 pass
             time.sleep(3)
